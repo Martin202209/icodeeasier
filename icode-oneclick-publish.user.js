@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iCode 做题情况 - 一键发下一题
 // @namespace    icode-admin-ext
-// @version      0.4.36
+// @version      0.4.37
 // @description  在「做题情况」页导出按钮旁加一个「发下一题」，并把学员表格的「有道ID」挪到最后一列、「学生昵称」挪到倒数第二列
 // @author       有道张老师
 // @match        https://icode-admin.youdao.com/*
@@ -749,7 +749,7 @@
 
   /* ================= 配置 ================= */
   const API = location.protocol + '//icodecontest-online-api.youdao.com';
-  const VERSION = '0.4.36';
+  const VERSION = '0.4.37';
   const DRY_RUN = false;      // true = 只算不发
   const BTN_TEXT = '发下一题';  // 两个字的话 antd 会自动插空格，尽量别用两字
   const NEXT_MODE = 'sequence'; // 'sequence' 顺序推进（默认） | 'gap' 只补最早的洞
@@ -782,7 +782,8 @@
 
   function pageCtx() {
     const hash = location.hash || '';
-    const m = hash.match(/^#\/class\/(\d+)/);
+    // 同时取出班级 ID 与 URL 末段的有道课程 ID（#/class/{classId}/{youdaoCourseId}）。
+    const m = hash.match(/^#\/class\/(\d+)(?:\/(\d+))?/);
     if (!m) return null;
     const q = {};
     const qs = hash.split('?')[1];
@@ -790,7 +791,7 @@
       const i = kv.indexOf('=');
       if (i > 0) q[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1));
     });
-    return { classId: m[1], sourceType: q.sourceType || 'xbk' };
+    return { classId: m[1], youdaoCourseId: m[2] || '', sourceType: q.sourceType || 'xbk' };
   }
 
   /** 拉取题目列表并算出「下一题」 */
@@ -1075,15 +1076,25 @@
     if (!youdaoCourseId) return [];
     try {
       const res = await jget(`/api/admin/course/getTuringCoursesByYoudaoCourseIdFillLesson?page=1&size=999&youdaoCourseId=${youdaoCourseId}`);
-      const out = [];
+      const all = [];
       for (const c of res?.data?.list || []) {
         const turingCourseId = c.turingCourseId ?? c.id;
         for (const l of c.lessonList || []) {
-          if (norm(l.title) !== norm(lessonTitle)) continue;
-          out.push({ turingCourseId, lessonId: l.id });
+          if (turingCourseId == null || l.id == null) continue;
+          all.push({ turingCourseId, lessonId: l.id, title: l.title || '' });
         }
       }
-      return out.filter(x => x.turingCourseId != null && x.lessonId != null);
+      const exact = all.filter(x => norm(x.title) === norm(lessonTitle));
+      if (exact.length) return exact;
+      // 标题被后台改写（加前后缀/标点）时放宽为包含匹配，命中唯一一个才采用。
+      const target = norm(lessonTitle);
+      if (!target) return [];
+      const loose = all.filter(x => {
+        const t = norm(x.title);
+        return t && (t.includes(target) || target.includes(t));
+      });
+      if (loose.length) console.warn('[iCode 助手] 课时标题未精确匹配，采用宽松匹配：', lessonTitle, '→', loose.map(x => x.title));
+      return loose.length === 1 ? loose : [];
     } catch (error) {
       console.warn('[iCode 助手] 有道课程课时读取失败', error);
       return [];
@@ -1103,20 +1114,56 @@
   // 学生题目条目字段名不统一，统一取出 problemId/类型/名称。
   function readProblem(entry) {
     if (entry == null) return null;
-    if (typeof entry !== 'object') return { problemId: entry, problemType: null, title: '' };
+    if (typeof entry !== 'object') return { problemId: entry, problemType: null, baseType: null, title: '' };
     const nested = entry.problem || entry.problemInfo || {};
     const problemId = entry.problemId ?? entry.id ?? nested.id ?? nested.problemId;
     if (problemId == null) return null;
-    // problemType：1=选择题 2=编程题 3=填空题；未知类型按编程题处理。
+    // problemType：1=选择题 2=编程题 3=填空题；未知类型留空，由详情接口回填。
     const rawType = entry.problemType ?? entry.type ?? nested.problemType ?? nested.type;
     const problemType = rawType == null || rawType === '' ? null : Number(rawType);
-    if (problemType === 1 || problemType === 3) return null;
     return {
       problemId,
       problemType: entry.lessonProblemType ?? entry.lessonProblemTypeValue ?? problemType,
+      // 真实题型：lessonProblemType 与 problemType 可能不同，判定选择题/填空题用它。
+      baseType: problemType,
       title: entry.title ?? nested.title ?? '',
       orderNum: Number(entry.orderNum ?? nested.orderNum ?? NaN),
+      // 选择题/填空题的作答直接挂在学生列表条目上，字段名各版本不一。
+      answer: pickField(entry, ANSWER_KEYS) || pickField(nested, ANSWER_KEYS),
+      correct: pickField(entry, CORRECT_KEYS),
+      submitTime: pickField(entry, ['submitTime', 'submitAt', 'lastSubmitTime', 'commitTime']),
     };
+  }
+  // 学生作答字段。题解/参考答案字段（answer、correctAnswer）不能算作答，必须排除。
+  const ANSWER_KEYS = ['studentAnswer', 'userAnswer', 'answerContent', 'myAnswer', 'commitContent', 'optionAnswer', 'answerList', 'chooseAnswer'];
+  const CORRECT_KEYS = ['isCorrect', 'correct', 'rightFlag', 'answerStatus', 'passFlag'];
+  // 选择题/填空题只有一次作答机会，提交记录里若带答案也一并取出。
+  function answerFromSubmission(sub) {
+    if (!sub) return '';
+    return String(pickField(sub, ANSWER_KEYS) || sub.code || sub.content || '').trim();
+  }
+  function isChoiceOrFill(problemType) {
+    return Number(problemType) === 1 || Number(problemType) === 3;
+  }
+  // 详情接口的 type 字段与「1=选择题」枚举不是一个语义（编程题也返回 1），
+  // 因此按内容判型：有选项=选择题，有语言/样例=编程题。
+  function guessProblemType(detail) {
+    if (!detail) return null;
+    if (normalizeOptions(detail).length) return 1;
+    if (Array.isArray(detail.language) && detail.language.length) return 2;
+    if (Array.isArray(detail.samples) && detail.samples.some(s => s && (s.inputSample != null || s.input != null || s.outputSample != null))) return 2;
+    if (detail.template != null || detail.judgeType != null || detail.problemNo) return 2;
+    return null;
+  }
+  // 选择题/填空题的判定字段各版本不一，统一收敛成与提交状态一致的中文。
+  function correctStatus(value) {
+    if (value == null || value === '') return '';
+    if (typeof value === 'boolean') return value ? '答案正确' : '答案错误';
+    if (typeof value === 'number') return value > 0 ? '答案正确' : '答案错误';
+    const text = String(value).trim();
+    if (/^(true|y|yes|1)$/i.test(text)) return '答案正确';
+    if (/^(false|n|no|0)$/i.test(text)) return '答案错误';
+    return statusText(text, '');
   }
   // 导出用时间：2026.09.13 18:27（去秒、点号分隔）。
   function exportTime(value) {
@@ -1128,7 +1175,10 @@
   }
   // 状态列形如「答案正确 100」；只有答案正确才算通过。
   function verdictOf(statusTextValue) {
-    return /^答案正确/.test(statusTextValue) ? '✅ 正确' : '❌ 错误';
+    const text = String(statusTextValue || '');
+    // 判定字段缺失时留空，避免把「未取到结论」误报成错误。
+    if (!text.trim()) return '';
+    return /^答案正确/.test(text) ? '✅ 正确' : '❌ 错误';
   }
   const NO_SUBMISSION = '(无提交记录)';
   // 题目详情接口字段名在不同课时版本间有出入，逐个候选取第一个非空值。
@@ -1158,14 +1208,57 @@
       return res?.data || null;
     }
   }
-  // 与 Python 版 extract_problem_info 一致：题目名称/描述/输入/输出/样例/提示。
+  // 选择题选项字段各课时版本不统一，按候选字段名逐个尝试。
+  const OPTION_LIST_KEYS = ['optionList', 'options', 'optionInfoList', 'problemOptionList', 'choiceList', 'choiceOptions', 'choices', 'items'];
+  const OPTION_LABEL_KEYS = ['optionKey', 'optionLabel', 'key', 'label', 'optionIndexStr', 'optionIndex', 'index', 'optionNum', 'sort'];
+  const OPTION_TEXT_KEYS = ['optionContent', 'content', 'optionText', 'text', 'optionValue', 'value', 'option', 'description'];
+  function normalizeOptions(detail) {
+    for (const key of OPTION_LIST_KEYS) {
+      const out = optionsFromList(detail?.[key]);
+      if (out.length) return out;
+    }
+    // 字段名未命中时，扫描题目对象里的数组（排除样例/提示类），取第一个像选项的。
+    const skip = /sample|example|test|hint|tip|prompt|input|output|case/i;
+    const scan = (obj) => {
+      for (const [key, value] of Object.entries(obj || {})) {
+        if (skip.test(key) || !Array.isArray(value) || !value.length) continue;
+        const out = optionsFromList(value);
+        if (out.length) return out;
+      }
+      return [];
+    };
+    const direct = scan(detail);
+    return direct.length ? direct : scan(detail?.problem);
+  }
+  function optionsFromList(raw) {
+    if (!Array.isArray(raw) || raw.length < 2 || raw.length > 10) return [];
+    const out = [];
+    raw.forEach((item, index) => {
+      if (item == null) return;
+      const fallbackLabel = String.fromCharCode(65 + index);
+      if (typeof item !== 'object') {
+        const text = compactText(item);
+        if (text) out.push({ label: fallbackLabel, text });
+        return;
+      }
+      const label = String(pickField(item, OPTION_LABEL_KEYS) || fallbackLabel);
+      const text = compactText(pickField(item, OPTION_TEXT_KEYS));
+      if (text) out.push({ label, text });
+    });
+    // 至少要有一半元素解析出文字，才认定这是选项列表。
+    return out.length * 2 >= raw.length ? out : [];
+  }
+  // 与 Python 版 extract_problem_info 一致：题目名称/描述/选项/输入/输出/样例/提示。
   function formatProblemInfo(detail, fallbackTitle) {
     if (!detail) return '';
     const lines = [];
     const title = compactText(pickField(detail, ['title', 'problemTitle', 'name'])) || compactText(fallbackTitle);
     if (title) lines.push('题目名称：' + title);
-    const desc = compactText(pickField(detail, ['description', 'problemDescription', 'content', 'desc']));
+    const desc = compactText(pickField(detail, ['description', 'problemDescription', 'desc'])
+      || (typeof detail.content === 'string' ? detail.content : ''));
     if (desc) lines.push('题目描述：\n' + desc);
+    const options = normalizeOptions(detail);
+    if (options.length) lines.push('选项：\n' + options.map(o => o.label + '. ' + o.text).join('\n'));
     const input = compactText(pickField(detail, ['inputDescription', 'inputDesc', 'input']));
     if (input) lines.push('输入描述：\n' + input);
     const output = compactText(pickField(detail, ['outputDescription', 'outputDesc', 'output']));
@@ -1199,7 +1292,8 @@
     });
     await Promise.all(workers);
   }
-  // 宽表：第1行表头，第2行题目信息，第3行起每名学生一行，每关四列（代码 / 是否正确 / 提交时间 / 状态）。
+  // 宽表：第1行表头，第2行题目信息，第3行起每名学生一行，每关四列（作答 / 是否正确 / 提交时间 / 状态）。
+  // 选择题与填空题只有一次作答机会，作答列显示选项/答案，提交时间列留空。
   function buildWideRows(students, levelIds, results, problemInfo) {
     const header = ['学生姓名', '学生昵称'];
     for (let i = 1; i <= levelIds.length; i++) {
@@ -1216,10 +1310,12 @@
       for (const levelId of levelIds) {
         const hit = results.get(row.userId + '|' + levelId);
         if (!hit || !hit.latest) {
-          line.push(NO_SUBMISSION, '❌ 错误', '无', hit?.note ? '读取失败' : '未提交');
+          // 选择题/填空题未作答时提交记录接口本就返回空，此时提示未作答而非无提交记录。
+          line.push(hit?.choice ? '(未作答)' : NO_SUBMISSION, '❌ 错误', hit?.choice ? '' : '无', hit?.note ? '读取失败' : '未提交');
           continue;
         }
-        line.push(hit.latest.code || '', verdictOf(hit.status), exportTime(hit.latest.submitTime), hit.status);
+        // 选择题/填空题只有一次机会且不记提交时间，提交时间列留空。
+        line.push(hit.latest.code || '', verdictOf(hit.status), hit.choice ? '' : exportTime(hit.latest.submitTime), hit.status);
       }
       rows.push(line);
     }
@@ -1263,20 +1359,26 @@
     const courses = await jget(`/api/admin/course/getTuringCoursesByClass?page=1&size=999&classId=${ctx.classId}&sourceType=${ctx.sourceType}&fillLesson=true`);
     const course = (courses?.data?.list || []).find(c => c.turingCourseTitle === sel.courseTitle);
     if (!course) throw new Error('未找到课程「' + sel.courseTitle + '」');
-    const lesson = (course.lessonList || []).find(l => norm(l.title) === norm(sel.lessonTitle));
-    if (!lesson) throw new Error('未找到课时「' + sel.lessonTitle + '」');
     // 课程 ID / 课时 ID / sourceType 随接口版本不同，探测出学生带题目最多的组合。
-    const urlCourseId = (location.hash.match(/^#\/class\/\d+\/(\d+)/) || [])[1];
+    const urlCourseId = ctx.youdaoCourseId || (location.hash.match(/^#\/class\/\d+\/(\d+)/) || [])[1];
     const lessonCandidates = [];
     const pushCandidate = (turingCourseId, lessonId) => {
       if (turingCourseId == null || lessonId == null) return;
       const key = turingCourseId + ':' + lessonId;
       if (!lessonCandidates.some(x => x.key === key)) lessonCandidates.push({ key, turingCourseId, lessonId });
     };
+    const extras = await youdaoCourseLessons(urlCourseId, sel.lessonTitle);
+    let lesson = (course.lessonList || []).find(l => norm(l.title) === norm(sel.lessonTitle));
+    // 班级接口的课时列表没有该课时时，退回按有道课程 ID 取课时（两者课时 ID 空间可能不同）。
+    if (!lesson && extras.length) {
+      console.warn('[iCode 助手] 班级接口未匹配到课时，改用有道课程接口', urlCourseId, extras);
+      lesson = { id: extras[0].lessonId, title: sel.lessonTitle };
+    }
+    if (!lesson) throw new Error('未找到课时「' + sel.lessonTitle + '」（班级接口与有道课程接口均未匹配，youdaoCourseId=' + (urlCourseId || '无') + '）');
     pushCandidate(course.turingCourseId ?? course.id, lesson.id);
     pushCandidate(course.id, lesson.id);
     pushCandidate(urlCourseId, lesson.id);
-    for (const extra of await youdaoCourseLessons(urlCourseId, sel.lessonTitle)) {
+    for (const extra of extras) {
       pushCandidate(extra.turingCourseId, extra.lessonId);
     }
     // sourceType 只影响班级维度的过滤，探测结果里带上有效值。
@@ -1305,15 +1407,20 @@
     }
     const titles = new Map();
     let lessonProblems = [];
+    // 课时题目列表的 problemType 最权威，用它校正学生条目里的题型。
+    const typeMap = new Map();
     try {
       const { problems, published } = await loadProblems(ctx, { id: lessonId }, sel.type);
       // 学生数据缺题目字段时用它兜底；优先已发布，未发布则用全部题目。
       const source = published?.length ? published : problems;
       lessonProblems = source
-        .map(p => ({ problemId: p.id, problemType: Number(p.problemType), title: p.title || '', orderNum: Number(p.orderNum) }))
-        // problemType 未知时保留，只剔除明确的选择题/填空题。
-        .filter(p => p.problemId != null && p.problemType !== 1 && p.problemType !== 3);
-      for (const p of lessonProblems) titles.set(String(p.problemId), p.title);
+        .map(p => ({ problemId: p.id, problemType: Number(p.problemType), baseType: Number(p.problemType), title: p.title || '', orderNum: Number(p.orderNum) }))
+        // 选择题、填空题也纳入：快照要带选项与学生答案，只是不取提交时间。
+        .filter(p => p.problemId != null);
+      for (const p of lessonProblems) {
+        titles.set(String(p.problemId), p.title);
+        if (Number.isFinite(p.baseType)) typeMap.set(String(p.problemId), p.baseType);
+      }
     } catch (error) { console.warn('[iCode 助手] 题目列表读取失败', error); }
     const tasks = [];
     const studentRows = [];
@@ -1327,7 +1434,13 @@
         const prob = readProblem(entry);
         if (!prob) continue;
         if (prob.title && !titles.get(String(prob.problemId))) titles.set(String(prob.problemId), prob.title);
-        tasks.push({ userId, name, problemId: prob.problemId, problemType: prob.problemType || sel.type, orderNum: prob.orderNum });
+        tasks.push({
+          userId, name, problemId: prob.problemId, problemType: prob.problemType || sel.type, orderNum: prob.orderNum,
+          // 题型以课时题目列表为准，学生条目里的类型字段会随接口版本漂移。
+          baseType: typeMap.get(String(prob.problemId)) ?? prob.baseType,
+          // 选择题/填空题的作答与判定直接来自学生列表。
+          answer: prob.answer, correct: prob.correct, submitTime: prob.submitTime,
+        });
       }
     }
     // 学生列表不带题目信息时，退回用课时题目 × 全部学生。
@@ -1339,17 +1452,17 @@
         const name = stu.noteName || stu.userNickName || String(userId);
         if (!studentRows.some(row => row.userId === userId)) studentRows.push({ userId, name, nickname: stu.userNickName || '' });
         for (const prob of lessonProblems) {
-          tasks.push({ userId, name, problemId: prob.problemId, problemType: sel.type, orderNum: prob.orderNum });
+          tasks.push({ userId, name, problemId: prob.problemId, problemType: prob.problemType || sel.type, orderNum: prob.orderNum, baseType: prob.baseType });
         }
       }
     }
     if (!tasks.length) {
       // 定位不到题目时把接口原始结构暴露出来，便于适配字段。
-      console.warn('[iCode 助手] 未取到编程题。学生样本：', students[0]);
+      console.warn('[iCode 助手] 未取到题目作答。学生样本：', students[0]);
       console.warn('[iCode 助手] 课时题目样本：', lessonProblems[0]);
       console.warn('[iCode 助手] 探测记录：', probeLog);
       ui.reset();
-      window.alert('该课时下没有可取的编程题。\n\n探测：' + probeLog.join('\n') +
+      window.alert('该课时下没有可取的题目作答。\n\n探测：' + probeLog.join('\n') +
         '\n\n学生字段：' + Object.keys(students[0] || {}).join(', ') +
         '\n学生题目数：' + studentProblems(students[0] || {}).length +
         '\n课时题目数：' + lessonProblems.length +
@@ -1375,13 +1488,23 @@
     // 第二行题目信息：逐题调用详情接口，失败时退回题目列表里的标题。
     ui.busy('读取题目信息…');
     const problemInfo = new Map();
+    // 详情内容判型替代课时列表的 problemType：两者枚举语义不一致。
+    const detailTypes = new Map();
     const detailTasks = levelIds.map((levelId) => {
       const task = tasks.find(t => String(t.problemId) === levelId);
-      return { levelId, problemId: levelId, problemType: task?.problemType ?? sel.type, title: titles.get(String(levelId)) || task?.title || '' };
+      const type = task?.baseType ?? task?.problemType ?? sel.type;
+      return { levelId, problemId: levelId, problemType: type, title: titles.get(String(levelId)) || task?.title || '' };
     });
     await mapLimit(detailTasks, 6, async (item) => {
       try {
-        const text = formatProblemInfo(await fetchProblemDetail(turingCourseId, lessonId, item.problemId, item.problemType), item.title);
+        const detail = await fetchProblemDetail(turingCourseId, lessonId, item.problemId, item.problemType);
+        const guessed = guessProblemType(detail);
+        if (guessed != null) detailTypes.set(String(item.levelId), guessed);
+        if (guessed === 1 && !normalizeOptions(detail).length) {
+          // 判为选择题却没解析出选项：输出可复制的原始结构，便于按真实字段适配。
+          console.warn('[iCode 助手] 未解析到选项 raw『' + item.problemId + '』: ' + JSON.stringify(detail));
+        }
+        const text = formatProblemInfo(detail, item.title);
         problemInfo.set(String(item.levelId), text || item.title || '');
       } catch (error) {
         console.warn('[iCode 助手] 题目详情读取失败', item.problemId, error);
@@ -1397,12 +1520,33 @@
     try {
       await collectScoreBatch(tasks, async task => {
         check();
+        // 题型优先用详情内容判型，其次课时列表，最后学生条目。
+        const trueType = detailTypes.get(String(task.problemId)) ?? task.baseType ?? task.problemType;
+        const choice = isChoiceOrFill(trueType);
+        // 选择题/填空题只有一次作答机会，答案就在学生列表里；缺失时再退回提交记录接口取答案。
+        if (choice && task.answer) {
+          completed++;
+          ui.busy('取消快照（已取 ' + completed + '/' + tasks.length + '）');
+          const status = correctStatus(task.correct);
+          results.set(task.userId + '|' + task.problemId, {
+            latest: { code: task.answer, status }, status, note: '', choice: true,
+          });
+          return null;
+        }
         let latest = null, note = '';
         try {
           latest = latestSubmission(await fetchSubmissions(turingCourseId, lessonId, task.problemId, task.problemType, task.userId));
         } catch (error) { note = error.message; }
         check(); completed++;
         ui.busy('取消快照（已取 ' + completed + '/' + tasks.length + '）');
+        if (choice) {
+          const answer = answerFromSubmission(latest);
+          const status = correctStatus(task.correct) || (latest ? statusText(latest.status, latest.score) : '');
+          results.set(task.userId + '|' + task.problemId, {
+            latest: answer ? { code: answer, status } : null, status, note, choice: true,
+          });
+          return null;
+        }
         const status = latest ? statusText(latest.status, latest.score) : '';
         results.set(task.userId + '|' + task.problemId, { latest, status, note });
         return null;
