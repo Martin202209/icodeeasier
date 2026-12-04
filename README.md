@@ -15,7 +15,7 @@
 | 列序调整 | 自动 | 把「学生昵称」「有道ID」挪到表格最后两列，首次调整后自动跳过 |
 | 完成率排序 | 表头 | 给「得分率 / 最近提交时间」加本地排序（页面没有原生排序时） |
 
-代码快照的题目信息走接口 `POST /api/course/lesson/problem/detail`，接口清单见 [icode_api_reference.md](./icode_api_reference.md)。
+代码快照的题目信息走接口 `POST /api/course/lesson/problem/detail`，完整接口清单（含字段说明、坑、调试技巧）见 [icode_api_reference.md](./icode_api_reference.md)。
 
 ## 安装
 
@@ -30,7 +30,7 @@
 
 ```
 icode-oneclick-publish.user.js   用户脚本源码
-icode_api_reference.md           后台接口速查
+icode_api_reference.md           后台接口速查（16 节，含实测响应与坑位）
 README.md                        说明文档
 LICENSE                          MIT
 ```
