@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iCode 做题情况 - 一键发下一题
 // @namespace    icode-admin-ext
-// @version      0.4.37
+// @version      0.4.38
 // @description  在「做题情况」页导出按钮旁加一个「发下一题」，并把学员表格的「有道ID」挪到最后一列、「学生昵称」挪到倒数第二列
 // @author       有道张老师
 // @match        https://icode-admin.youdao.com/*
@@ -749,7 +749,7 @@
 
   /* ================= 配置 ================= */
   const API = location.protocol + '//icodecontest-online-api.youdao.com';
-  const VERSION = '0.4.37';
+  const VERSION = '0.4.38';
   const DRY_RUN = false;      // true = 只算不发
   const BTN_TEXT = '发下一题';  // 两个字的话 antd 会自动插空格，尽量别用两字
   const NEXT_MODE = 'sequence'; // 'sequence' 顺序推进（默认） | 'gap' 只补最早的洞
@@ -1056,20 +1056,40 @@
     if (raw.toLowerCase().includes('partial')) return score == null || score === '' ? '部分正确' : '部分正确 ' + score;
     return raw;
   }
+  // 学生列表接口在不同版本/班型下路径不同：xbk 班级走 getXbkClassStudents，其余走 getStudentList。
+  // 先试上次成功的路径，失败再轮询全部候选；成功路径缓存下来，避免每页都浪费一次失败请求。
+  const STUDENT_LIST_APIS = ['/api/admin/class/getXbkClassStudents', '/api/admin/class/getStudentList'];
+  const STUDENT_PAGE_SIZE = 50;
+  let goodStudentListApi = null;
+  function studentListApis(sourceType) {
+    const prefer = sourceType === 'xbk' ? STUDENT_LIST_APIS : STUDENT_LIST_APIS.slice().reverse();
+    return goodStudentListApi ? [goodStudentListApi].concat(prefer.filter(p => p !== goodStudentListApi)) : prefer;
+  }
+  async function fetchStudentPage(lessonId, type, turingCourseId, ctx, sourceType, page, size) {
+    const qs = `?page=${page}&size=${size}&lessonId=${lessonId}&type=${type}&turingCourseId=${turingCourseId}&classId=${ctx.classId}&sourceType=${sourceType}`;
+    let lastError = null;
+    for (const api of studentListApis(sourceType)) {
+      try {
+        const res = await jget(api + qs);
+        goodStudentListApi = api;
+        return res?.data || {};
+      } catch (error) { lastError = error; }
+    }
+    throw new Error((lastError?.message || '所有学生列表接口均失败') + '（已尝试：' + studentListApis(sourceType).join('、') + '）');
+  }
   async function fetchStudents(lessonId, type, turingCourseId, ctx, sourceType) {
     const out = [];
-    for (let page = 1; page <= 50; page++) {
-      const res = await jget(`/api/admin/class/getStudentList?page=${page}&size=200&lessonId=${lessonId}&type=${type}&turingCourseId=${turingCourseId}&classId=${ctx.classId}&sourceType=${sourceType}`);
-      const list = res?.data?.list || [];
+    for (let page = 1; page <= 100; page++) {
+      const data = await fetchStudentPage(lessonId, type, turingCourseId, ctx, sourceType, page, STUDENT_PAGE_SIZE);
+      const list = data.list || [];
       out.push(...list);
-      if (!list.length || page >= Number(res?.data?.pages || 1)) break;
+      if (!list.length || page >= Number(data.pages || 1)) break;
     }
     return out;
   }
   // 探测只取首页，避免多组合尝试时翻页开销。
   async function probeStudents(lessonId, type, turingCourseId, ctx, sourceType) {
-    const res = await jget(`/api/admin/class/getStudentList?page=1&size=200&lessonId=${lessonId}&type=${type}&turingCourseId=${turingCourseId}&classId=${ctx.classId}&sourceType=${sourceType}`);
-    return res?.data || {};
+    return await fetchStudentPage(lessonId, type, turingCourseId, ctx, sourceType, 1, STUDENT_PAGE_SIZE);
   }
   // 参照 Python 脚本：用 URL 末段的 youdaoCourseId 取课时列表，课时 ID 空间可能与班级接口不同。
   async function youdaoCourseLessons(youdaoCourseId, lessonTitle) {

@@ -194,14 +194,26 @@ GET /api/admin/lesson/getProblemListPublishTypeOfLessonWithClass
 ## 5. 学生列表（含题目与作答摘要）★核心
 
 ```
-GET /api/admin/class/getStudentList
-    ?page=1&size=200
+GET /api/admin/class/getXbkClassStudents     ← xbk 班级实际使用
+GET /api/admin/class/getStudentList          ← 旧路径，部分环境仍可用
+    ?page=1&size=50
     &lessonId={lessonId}
     &type={type}
     &turingCourseId={turingCourseId}
     &classId={classId}
     &sourceType={sourceType}
 ```
+
+> **路径会变**。实测（2026-12）网页原生刷新学生表格调用的是 `getXbkClassStudents`，而早期脚本用的是 `getStudentList`。用错路径时后端返回 `{code: 非0, msg: "error"}`——注意 `msg` 就是字面量 `error`，看不出是路径问题。
+>
+> 脚本 v0.4.38 起两个路径都试，并缓存成功的那个（`icode-oneclick-publish.user.js:1059`）：
+
+```js
+const STUDENT_LIST_APIS = ['/api/admin/class/getXbkClassStudents', '/api/admin/class/getStudentList'];
+let goodStudentListApi = null;   // 成功后固定复用，避免每页都多打一次失败请求
+```
+
+`size` 用 **50**（与网页原生请求一致）。早期用 200 是未验证的假设。
 
 响应 `data = { list, total, pages }`，`list[]` 每名学生：
 
